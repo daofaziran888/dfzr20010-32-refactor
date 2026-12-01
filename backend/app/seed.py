@@ -405,6 +405,7 @@ SEED_ROWS: dict[str, list[dict[str, Any]]] = {
          "登记编号": "SUMM-0003", "负责人": "鑫总结",
          "生效版本": "v1.0", "备注说明": "裁判组复盘报告"},
     ],
+    "ranking_calc": [],
     "legacy": [
         {"id": 1, "status": "草稿", "pending": True, "abnormal": False,
          "归档类型": "成绩数据", "关联赛项": "男子100米",

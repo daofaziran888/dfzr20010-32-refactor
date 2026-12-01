@@ -10,6 +10,7 @@ from app.services.athlete import AthleteService
 from app.services.referee import RefereeService
 from app.services.score_entry import ScoreEntryService
 from app.services.ranking import RankingService
+from app.services.ranking_calc import RankingCalcService
 from app.services.protest import ProtestService
 from app.services.award import AwardService
 from app.services.timeline import TimelineService
@@ -30,6 +31,7 @@ SERVICES: dict[str, BaseModuleService] = {
     "referee": RefereeService(),
     "score_entry": ScoreEntryService(),
     "ranking": RankingService(),
+    "ranking_calc": RankingCalcService(),
     "protest": ProtestService(),
     "award": AwardService(),
     "timeline": TimelineService(),

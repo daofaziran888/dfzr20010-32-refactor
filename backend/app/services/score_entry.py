@@ -1,9 +1,16 @@
-"""成绩录入领域服务：录入成绩后自动触发排名重算。"""
+"""成绩录入领域服务：录入成绩后自动触发排名重算。
+
+重算的候选收集与排序统一走 ``app.ranking_core``，并由
+``RankingCalcService`` 固化每次重算凭据；成绩名次与排名榜按同一份
+重算顺序结果写入，赛果归档可按该凭据回放复核。
+"""
 from __future__ import annotations
 
 from typing import Any
 
+from app import ranking_core as core
 from app.services.base import BaseModuleService
+from app.services.ranking_calc import calc_service
 from app.store import store
 
 
@@ -95,68 +102,63 @@ class ScoreEntryService(BaseModuleService):
         if action == "录入成绩":
             match_name = (entry.get("对应场次") or "").strip()
             if match_name:
-                self._trigger_ranking_recalc(match_name)
+                self._trigger_ranking_recalc(match_name, trigger_entry_id=entry_id)
 
-    def _trigger_ranking_recalc(self, event_name: str) -> None:
-        """根据当前确认成绩重新计算并更新排名记录。"""
-        score_entries = [
-            s for s in store.rows("score_entry")
-            if s.get("status") == "已确认"
-            and (s.get("对应场次") or "").strip() == event_name.strip()
-        ]
-        if not score_entries:
+    def _trigger_ranking_recalc(self, event_name: str,
+                                trigger_entry_id: int | None = None) -> None:
+        """根据当前已认可成绩执行一次重算，并按同一份顺序更新名次与榜单。
+
+        流程（与外层成绩确认处于同一事务，中断则整体不生效）：
+        1. 共用计算口径收集「已确认」候选并稳定排序，固化重算计算记录；
+        2. 用记录中的名次结果回写成绩记录的「排名」；
+        3. 用同一份顺序结果重写排名榜，榜单行回链计算记录。
+        """
+        # 无已认可候选时不生成计算记录、不产生写入，沿用既有约定。
+        if not core.confirmed_scores(store.rows("score_entry"), event_name):
             return
 
-        # 查找赛项类型决定排序方式
-        events = store.cross_read("sport_event")
-        event = next((e for e in events if e.get("项目名称") == event_name), None)
-        sport_type = (event.get("组别分类") or "") if event else ""
-        reverse = not any(kw in event_name for kw in ["跑", "接力", "游泳", "跳水"])
-
-        ranked = sorted(
-            score_entries,
-            key=lambda x: float(str(x.get("得分", "0")).strip() or "0"),
-            reverse=reverse,
+        record = calc_service.create_recalc(
+            event_name,
+            source="成绩录入确认",
+            trigger_entry_id=trigger_entry_id,
         )
+        if record is None:
+            return
 
-        # Persist ranking changes in a separate transaction
+        ranked_rows = [
+            next(row for row in store.rows("score_entry") if row.get("id") == item["成绩记录id"])
+            for item in record["名次结果"]
+        ]
+
+        # 成绩详情中的名次与确认成绩榜按同一顺序结果回写。
+        for idx, se in enumerate(ranked_rows):
+            se["排名"] = str(idx + 1)
+
+        # Persist ranking changes in a separate module edit (同一事务连接)
         with store.edit("ranking"):
             rankings = store.rows("ranking")
             # Remove old rankings for this event
             rankings[:] = [r for r in rankings
                            if (r.get("计算依据") or "").strip() != event_name.strip()]
 
-            # Upsert new rankings
-            for idx, se in enumerate(ranked):
-                participant = (se.get("参赛方") or "").strip()
-                score = (se.get("得分") or "").strip()
-                existing = next(
-                    (r for r in rankings
-                     if (r.get("计算依据") or "").strip() == event_name.strip()
-                     and (r.get("排名规则") or "").strip() == participant.strip()),
-                    None
-                )
-                if existing:
-                    existing["当前排名"] = str(idx + 1)
-                    existing["status"] = "已确认"
-                    existing["pending"] = False
-                else:
-                    new_id = max((int(r.get("id", 0)) for r in rankings), default=0) + 1
-                    rankings.append({
-                        "id": new_id,
-                        "status": "已确认",
-                        "pending": False,
-                        "abnormal": False,
-                        "计算依据": event_name,
-                        "排名规则": participant,
-                        "当前排名": str(idx + 1),
-                        "计算时间": "自动触发",
-                        "登记编号": f"RANK-{new_id:04d}",
-                        "负责人": "系统自动",
-                        "生效版本": "v1.0",
-                        "备注说明": f"成绩录入后自动计算，得分={score}",
-                    })
-
-        # Update score entry rankings too
-        for idx, se in enumerate(ranked):
-            se["排名"] = str(idx + 1)
+            # 按重算顺序结果写入新榜单
+            for idx, item in enumerate(record["名次结果"]):
+                participant = str(item.get("参赛方", "")).strip()
+                score = str(item.get("得分", "")).strip()
+                new_id = max((int(r.get("id", 0)) for r in rankings), default=0) + 1
+                rankings.append({
+                    "id": new_id,
+                    "status": "已确认",
+                    "pending": False,
+                    "abnormal": False,
+                    "计算依据": event_name,
+                    "排名规则": participant,
+                    "当前排名": str(idx + 1),
+                    "计算时间": "自动触发",
+                    "登记编号": f"RANK-{new_id:04d}",
+                    "负责人": "系统自动",
+                    "生效版本": "v1.0",
+                    "备注说明": f"成绩录入后自动计算，得分={score}",
+                    "计算记录id": record["id"],
+                    "计算编号": record["计算编号"],
+                })

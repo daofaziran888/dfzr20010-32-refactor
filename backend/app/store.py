@@ -27,6 +27,16 @@ class Store:
                     for name, rows in SEED_ROWS.items()
                 ],
             )
+            # 旧库可能缺少后续新增模块，按种子定义补齐，避免首次写入时整模块被误建为空。
+            existing = {name for (name,) in db.execute("SELECT name FROM modules")}
+            db.executemany(
+                "INSERT INTO modules VALUES (?,?)",
+                [
+                    (name, json.dumps(rows, ensure_ascii=False))
+                    for name, rows in SEED_ROWS.items()
+                    if name not in existing
+                ],
+            )
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
@@ -230,35 +240,21 @@ class Store:
         ]
 
     def recalculate_ranking(self, event_id: int) -> dict[str, Any]:
-        """根据指定赛项已确认的成绩重新计算排名。"""
+        """根据指定赛项已确认的成绩重新计算排名（只读，不产生任何写入）。"""
+        from app import ranking_core as core
+
         events = self.cross_read("sport_event")
         event = next((e for e in events if e.get("id") == event_id), None)
         if event is None:
             return {"ok": False, "message": f"赛项 {event_id} 不存在"}
 
         event_name = (event.get("项目名称") or "").strip()
-        score_entries = self.cross_read("score_entry")
-        event_scores = [
-            s for s in score_entries
-            if s.get("status") == "已确认"
-            and (s.get("对应场次") or "").strip() == event_name
-        ]
+        # 候选必须来自已认可（已确认）的成绩输入。
+        event_scores = core.confirmed_scores(self.cross_read("score_entry"), event_name)
 
         # 径赛：分数越小排名越靠前（时间）；田赛：分数越大排名越靠前（距离/分数）
-        sport_type = (event.get("组别分类") or "")
-        reverse = False
-        # 短跑类：按时间升序（小越好）
-        if any(kw in event_name for kw in ["跑", "接力", "游泳", "跳水"]):
-            reverse = False
-        else:
-            # 跳远、铅球等：按成绩降序（大越好）
-            reverse = True
-
-        ranked = sorted(
-            event_scores,
-            key=lambda x: float(str(x.get("得分", "0")).strip() or "0"),
-            reverse=reverse,
-        )
+        reverse, _rule = core.resolve_direction(event_name)
+        ranked = core.rank_candidates(event_scores, reverse)
 
         result_stats = {
             "event_id": event_id,
@@ -278,21 +274,14 @@ class Store:
         return {"ok": True, "data": result_stats}
 
     def recalculate_rankings(self, event_name: str) -> list[dict[str, Any]]:
-        """根据成绩录入数据重新计算排名。"""
-        score_entries = [
-            s for s in self.cross_read("score_entry")
-            if s.get("status") == "已确认"
-        ]
-        event_scores = [
-            s for s in score_entries
-            if (s.get("对应场次") or "").strip() == event_name.strip()
-        ]
-        # Sort by score descending (higher score = better rank)
-        ranked = sorted(
-            event_scores,
-            key=lambda x: float(str(x.get("得分", "0")).strip() or "0"),
-            reverse=True,
-        )
+        """根据成绩录入数据重新计算排名（只读，固定按得分降序，沿用既有约定）。"""
+        from app import ranking_core as core
+
+        event_name = (event_name or "").strip()
+        # 该入口历史上固定降序（高分在前），方向约定保持不变。
+        reverse, _rule = core.resolve_direction(event_name, reverse=True)
+        event_scores = core.confirmed_scores(self.cross_read("score_entry"), event_name)
+        ranked = core.rank_candidates(event_scores, reverse)
         rankings = []
         for idx, entry in enumerate(ranked):
             rankings.append({

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app import ranking_core as core
 from app.services.base import BaseModuleService
 from app.store import store
 
@@ -27,13 +28,10 @@ class RankingService(BaseModuleService):
                 if event is None:
                     return f"计算依据「{event_name}」对应的赛项不存在"
 
-                # 检查是否有足够已确认的成绩记录
-                scores = store.cross_read("score_entry")
-                confirmed_scores = [
-                    s for s in scores
-                    if s.get("status") == "已确认"
-                    and (s.get("对应场次") or "").strip() == event_name
-                ]
+                # 检查是否有足够已确认的成绩记录（候选口径与重算共用）
+                confirmed_scores = core.confirmed_scores(
+                    store.cross_read("score_entry"), event_name
+                )
                 if not confirmed_scores:
                     return f"赛项「{event_name}」暂无已确认成绩，无法生成排名"
         return None
